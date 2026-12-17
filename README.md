@@ -16,7 +16,23 @@ claude plugin marketplace add kaelvalen/measure
 claude plugin install measure@measure
 ```
 
-Manual: copy `skills/measure/` to `~/.claude/skills/measure/`. The only runtime dependency is Python 3.9+, plus a profiler for your language (py-spy, perf, Node or Go).
+Manual: copy `skills/measure/` to `~/.claude/skills/measure/`. The pure-Python CLI runs on Python 3.9+ with no dependencies; build the optional C + assembly core (`make`) on Linux for userspace `rdpmc` hardware counters, CPU pinning, environment-size normalization, and alignment-controlled microbenchmarking.
+
+## Native C + Assembly core (`measure-core`)
+
+Build with `make` (builds `native/measure-core` and `native/libmeasure_core.so`, tested via `make test`):
+
+* **Serializing cycle timing (`native/src/arch_x86_64.S`, `arch_arm64.S`):** `CPUID + RDTSCP + LFENCE` entry and `RDTSCP + CPUID` exit (`ISB + CNTVCT_EL0` on ARM64), with `IA32_TSC_AUX` core-migration detection and automatic fence overhead calibration.
+* **Userspace `rdpmc` hardware counters (`native/src/pmu.c`):** Linux `perf_event_open` + lockless `perf_event_mmap_page` seqlock reader for zero-syscall IPC, cycles, retired instructions, branch misses, and L1D/LLC cache misses (with `read()` fallback when `cap_user_rdpmc` is disabled). Available on both external commands (`bench`/`compare --metric cycles|instructions|ipc|branch-misses|cache-misses`) and in-process kernels (`micro`/`micro-compare`).
+* **Alignment-controlled trampolines, env randomization & automatic counter diagnosis (`arch_x86_64.S`, `micro.c`, `runner.c`, `measure.py`):** 8 `.p2align 6` code-alignment slots (`+0B..+56B` mod 64) paired with 4 stack cache-line shifts (`+0B..+48B` mod 64, preserving 16-byte SysV ABI alignment) to measure and cancel fetch-window/stack layout artifacts, plus `--pin-cpu N` (`sched_setaffinity`), `--normalize-env` (equalizing `envp + cwd` across A and B), and `--randomize-env` (randomizing env padding `0..4080B` per run to convert stack-layout bias into symmetric noise). Whenever PMU counters are active, `compare` and `micro-compare` automatically cross-check retired instructions, cycles, branch misses, and cache misses to flag turbo-frequency drift or layout-suspect speedups (wall time/cycles moved while retired instructions and miss counters stayed flat).
+* **Zero-compile Linux fallback:** Even without running `make`, `measure.py` supports child-process `perf_event_open` via stdlib `ctypes`, `os.sched_setaffinity`, `--normalize-env`, `--randomize-env`, and automatic PMU diagnosis on Linux; `make` adds the C + assembly core for sub-microsecond `micro`/`micro-compare` (`rdpmc`, `CPUID/RDTSCP`, `.p2align 6` trampolines) and hardware `probe`.
+
+```
+make
+python3 skills/measure/scripts/measure.py doctor
+python3 skills/measure/scripts/measure.py compare --metric cycles --pin-cpu 0 --normalize-env --a-cwd .measure/base --b-cwd . -- <cmd>
+python3 skills/measure/scripts/measure.py micro-compare --lib ./native/tests/test_kernels.so --sym-a kernel_branchy --sym-b kernel_branchless --arg 256 --iters 100 --metric cycles
+```
 
 ## The rules
 

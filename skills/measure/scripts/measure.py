@@ -15,6 +15,7 @@ Single file, Python 3.9+, standard library only.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import glob
 import hashlib
 import html
@@ -28,13 +29,18 @@ import shlex
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+
+PMU_METRICS = ("cycles", "instructions", "ipc", "branch-misses", "cache-misses")
+ALL_METRICS = ("time", "rss") + PMU_METRICS
+MICRO_METRICS = ("tsc",) + PMU_METRICS
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -111,18 +117,48 @@ def fmt_time(s):
     return "%.1fµs" % (s * 1e6)
 
 
-METRIC_JSON = {"time": "wall_time_s", "rss": "peak_rss_mib", "parsed": "parsed"}
+METRIC_JSON = {
+    "time": "wall_time_s",
+    "rss": "peak_rss_mib",
+    "parsed": "parsed",
+    "cycles": "hw_cycles",
+    "instructions": "hw_instructions",
+    "ipc": "hw_ipc",
+    "branch-misses": "hw_branch_misses",
+    "cache-misses": "hw_cache_misses",
+}
 
 
 def metric_kind(args):
-    """'time' (wall clock), 'rss' (peak RSS in MiB) or 'parsed' (--parse)."""
-    if args.parse and args.metric == "rss":
-        raise MeasureError("--parse and --metric rss are mutually exclusive")
+    """'time', 'rss', PMU hardware counter metric, or 'parsed' (--parse)."""
+    if args.parse and args.metric != "time":
+        raise MeasureError("--parse and --metric %s are mutually exclusive" % args.metric)
     return "parsed" if args.parse else args.metric
 
 
 def metric_label(kind, parse):
-    return {"time": "wall time", "rss": "peak RSS"}.get(kind) or "parsed %r" % parse
+    return {
+        "time": "wall time",
+        "rss": "peak RSS",
+        "cycles": "HW cycles (PMU)",
+        "instructions": "HW instructions (PMU)",
+        "ipc": "IPC (instructions/cycle)",
+        "branch-misses": "HW branch misses (PMU)",
+        "cache-misses": "HW cache misses (PMU)",
+    }.get(kind) or "parsed %r" % parse
+
+
+def fmt_count(v):
+    a = abs(v)
+    if a >= 1e9:
+        return "%.3fG" % (v / 1e9)
+    if a >= 1e6:
+        return "%.2fM" % (v / 1e6)
+    if a >= 1e3:
+        return "%.2fk" % (v / 1e3)
+    if a == int(a):
+        return "%d" % int(v)
+    return "%.3f" % v
 
 
 def sample_value(res, kind, parse_re):
@@ -130,6 +166,23 @@ def sample_value(res, kind, parse_re):
         return res.wall
     if kind == "rss":
         return res.rss_mib
+    if kind in PMU_METRICS:
+        pmu = getattr(res, "pmu", None) or {}
+        if not pmu.get("available"):
+            raise MeasureError(
+                "--metric %s requires the native C+asm core (run `make`) and Linux perf_event_open "
+                "(check `measure doctor`)" % kind)
+        key = {
+            "cycles": "cycles",
+            "instructions": "instructions",
+            "ipc": "ipc",
+            "branch-misses": "branch_misses",
+            "cache-misses": "cache_misses",
+        }[kind]
+        val = float(pmu.get(key, 0.0))
+        if val <= 0.0 and kind in ("branch-misses", "cache-misses"):
+            return 1e-9
+        return val
     return extract_metric(parse_re, res.stdout, res.stderr)
 
 
@@ -138,6 +191,12 @@ def fmt_value(v, kind):
         return fmt_time(v)
     if kind == "rss":
         return "%.1fMiB" % v
+    if kind == "ipc":
+        return "%.3f IPC" % v
+    if kind in ("cycles", "instructions", "branch-misses", "cache-misses"):
+        return fmt_count(v)
+    if kind == "tsc":
+        return "%.1f cyc" % v
     return "%.4g" % v
 
 
@@ -303,19 +362,322 @@ def make_schedule(pairs, seed):
 
 
 # ---------------------------------------------------------------------------
+# Native C + Assembly core discovery
+# ---------------------------------------------------------------------------
+
+def find_native_core():
+    """Return path to native measure-core binary if built and executable, else None."""
+    env_bin = os.environ.get("MEASURE_CORE_BIN")
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.normpath(os.path.join(script_dir, "..", "..", "..", "native", "measure-core")),
+        os.path.join(script_dir, "measure-core"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return shutil.which("measure-core")
+
+
+def run_native_probe(pin_cpu=None):
+    """Run `measure-core probe --json` and return parsed dict, or None if unavailable."""
+    core = find_native_core()
+    if not core:
+        return None
+    argv = [core, "probe", "--json"]
+    if pin_cpu is not None:
+        argv += ["--pin-cpu", str(pin_cpu)]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=5.0)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def summarize_pmu_list(pmu_list):
+    """Aggregate median hardware counters across runs when PMU data is present."""
+    avail = [p for p in pmu_list if p and p.get("available")]
+    if not avail:
+        return None
+    return {
+        "n": len(avail),
+        "cycles_median": statistics.median([p["cycles"] for p in avail]),
+        "instructions_median": statistics.median([p["instructions"] for p in avail]),
+        "ipc_median": statistics.median([p["ipc"] for p in avail]),
+        "branch_misses_median": statistics.median([p["branch_misses"] for p in avail]),
+        "branch_miss_rate_median": statistics.median([p["branch_miss_rate"] for p in avail]),
+        "cache_misses_median": statistics.median([p["cache_misses"] for p in avail]),
+        "cache_event": avail[0].get("cache_event", "unavailable"),
+        "any_multiplexed": any(p.get("multiplexed") for p in avail),
+    }
+
+
+def diagnose_pmu_compare(verdict, kind, gain, min_effect, pmus_a, pmus_b,
+                         higher_better=False):
+    """Diagnose whether a speedup/regression reflects real work reduction,
+    microarchitectural efficiency, turbo/frequency drift, or a layout/alignment artifact."""
+    if verdict not in (IMPROVED, REGRESSED):
+        return None
+    pairs = [(a, b) for a, b in zip(pmus_a, pmus_b)
+             if a and b and a.get("available") and b.get("available")]
+    if not pairs:
+        return None
+
+    def _ratio_and_ci(field):
+        va = [float(a.get(field, 0.0)) for a, _ in pairs]
+        vb = [float(b.get(field, 0.0)) for _, b in pairs]
+        if min(va) <= 0.0 or min(vb) <= 0.0:
+            return None, None, None
+        r = paired_gain(va, vb, False)
+        lo, hi = gain_ci(va, vb, False)
+        return r, lo, hi
+
+    cyc_r, cyc_lo, cyc_hi = _ratio_and_ci("cycles")
+    inst_r, inst_lo, inst_hi = _ratio_and_ci("instructions")
+    bm_r, _, _ = _ratio_and_ci("branch_misses")
+    cm_r, _, _ = _ratio_and_ci("cache_misses")
+    ipc_a = statistics.median([float(a.get("ipc", 0.0)) for a, _ in pairs])
+    ipc_b = statistics.median([float(b.get("ipc", 0.0)) for _, b in pairs])
+
+    diag = {
+        "kind": "ok",
+        "severity": "info",
+        "message": "",
+        "cycles_ratio": cyc_r,
+        "instructions_ratio": inst_r,
+        "branch_misses_ratio": bm_r,
+        "cache_misses_ratio": cm_r,
+        "ipc_a": ipc_a,
+        "ipc_b": ipc_b,
+    }
+
+    up = 1.0 + min_effect
+    down = 1.0 / up
+    flat_band = 1.0 + min(0.01, min_effect)
+    inst_flat = (inst_r is not None and (1.0 / flat_band) <= inst_r <= flat_band)
+
+    # 1. Wall-time changed, but hardware core cycles stayed inside NO_EFFECT band -> turbo/DVFS!
+    if (kind == "time" and cyc_lo is not None and cyc_hi is not None
+            and cyc_lo >= down and cyc_hi <= up):
+        diag["kind"] = "turbo_frequency_artifact"
+        diag["severity"] = "warn"
+        diag["message"] = (
+            "WARNING: wall time changed (%.2fx) while HW core cycles stayed flat "
+            "(%.3fx [%.3f, %.3f]); likely turbo/frequency drift rather than a code change. "
+            "Re-run with --metric cycles or disable turbo." % (gain, cyc_r, cyc_lo, cyc_hi)
+        )
+        return diag
+
+    # 2. Retired instruction count moved in the SAME direction as the verdict
+    if inst_r is not None and (
+        (verdict == IMPROVED and inst_r > up) or
+        (verdict == REGRESSED and inst_r < down)
+    ):
+        diag["kind"] = "work_reduction" if verdict == IMPROVED else "work_increase"
+        diag["message"] = (
+            "retired instructions changed %.2fx (IPC %.2f → %.2f)"
+            % (inst_r, ipc_a, ipc_b)
+        )
+        return diag
+
+    # 3. Same (or opposite-direction) retired instructions while time/cycles moved
+    if kind in ("time", "cycles", "tsc"):
+        drivers = []
+        if bm_r is not None and (
+            (verdict == IMPROVED and bm_r > up) or (verdict == REGRESSED and bm_r < down)
+        ):
+            drivers.append("branch misses %.2fx" % bm_r)
+        if cm_r is not None and (
+            (verdict == IMPROVED and cm_r > up) or (verdict == REGRESSED and cm_r < down)
+        ):
+            drivers.append("%s %.2fx" % (pairs[0][0].get("cache_event", "cache misses"), cm_r))
+        if drivers:
+            diag["kind"] = "microarch_efficiency"
+            inst_note = (
+                "same retired instructions (%.3fx)" % inst_r if inst_flat
+                else "instructions ratio %.2fx" % inst_r
+            )
+            diag["message"] = (
+                "microarch effect (%s), driven by %s (IPC %.2f → %.2f)"
+                % (inst_note, ", ".join(drivers), ipc_a, ipc_b)
+            )
+            return diag
+        if inst_flat:
+            direction = "faster" if verdict == IMPROVED else "slower"
+            pct = abs(gain - 1.0) * 100.0
+            diag["kind"] = "layout_suspect"
+            diag["severity"] = "warn"
+            diag["message"] = (
+                "WARNING: B looks %.1f%% %s while retiring nearly identical instructions "
+                "(inst ratio %.3fx) with no corresponding drop in branch or cache misses "
+                "(IPC %.2f → %.2f). Could be a code-layout/alignment artifact; verify with "
+                "--randomize-env or check A/A calibration."
+                % (pct, direction, inst_r, ipc_a, ipc_b)
+            )
+            return diag
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Linux fallback: ctypes perf_event_open, CPU pinning & env pad
+# ---------------------------------------------------------------------------
+
+_PERF_SYSCALL_NR = {"x86_64": 298, "aarch64": 241, "arm64": 241}
+_PERF_TYPE_HARDWARE = 0
+_PERF_TYPE_HW_CACHE = 3
+_PERF_COUNT_HW_CPU_CYCLES = 0
+_PERF_COUNT_HW_INSTRUCTIONS = 1
+_PERF_COUNT_HW_CACHE_MISSES = 3
+_PERF_COUNT_HW_BRANCH_INSTRUCTIONS = 4
+_PERF_COUNT_HW_BRANCH_MISSES = 5
+_PERF_L1D_READ_MISS = 0 | (0 << 8) | (2 << 16)
+_PERF_READ_FMT_TIMES = 1 | 2  # TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING
+# disabled(0) | inherit(1) | exclude_kernel(5) | exclude_hv(6) | enable_on_exec(12)
+_PERF_CHILD_FLAGS = 0x1063
+_LIBC_CACHE = None
+
+
+def _get_libc():
+    global _LIBC_CACHE
+    if _LIBC_CACHE is None:
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.syscall.restype = ctypes.c_long
+            _LIBC_CACHE = libc
+        except OSError:
+            _LIBC_CACHE = False
+    return _LIBC_CACHE or None
+
+
+def _py_perf_open_one(libc, sys_nr, ev_type, config, pid):
+    buf = bytearray(128)
+    struct.pack_into("<IIQQQQQ", buf, 0,
+                     ev_type, len(buf), config, 0, 0,
+                     _PERF_READ_FMT_TIMES, _PERF_CHILD_FLAGS)
+    attr_ptr = (ctypes.c_char * len(buf)).from_buffer(buf)
+    fd = int(libc.syscall(ctypes.c_long(sys_nr), ctypes.byref(attr_ptr),
+                          ctypes.c_int(pid), ctypes.c_int(-1),
+                          ctypes.c_int(-1), ctypes.c_ulong(0)))
+    return fd
+
+
+def _py_perf_open_child(pid):
+    if not sys.platform.startswith("linux"):
+        return None
+    sys_nr = _PERF_SYSCALL_NR.get(platform.machine())
+    libc = _get_libc()
+    if sys_nr is None or libc is None:
+        return None
+    cyc_fd = _py_perf_open_one(libc, sys_nr, _PERF_TYPE_HARDWARE, _PERF_COUNT_HW_CPU_CYCLES, pid)
+    if cyc_fd < 0:
+        return None
+    fds = {
+        "cycles": cyc_fd,
+        "instructions": _py_perf_open_one(libc, sys_nr, _PERF_TYPE_HARDWARE, _PERF_COUNT_HW_INSTRUCTIONS, pid),
+        "branches": _py_perf_open_one(libc, sys_nr, _PERF_TYPE_HARDWARE, _PERF_COUNT_HW_BRANCH_INSTRUCTIONS, pid),
+        "branch_misses": _py_perf_open_one(libc, sys_nr, _PERF_TYPE_HARDWARE, _PERF_COUNT_HW_BRANCH_MISSES, pid),
+    }
+    cache_fd = _py_perf_open_one(libc, sys_nr, _PERF_TYPE_HW_CACHE, _PERF_L1D_READ_MISS, pid)
+    cache_event = "l1d_read_misses"
+    if cache_fd < 0:
+        cache_fd = _py_perf_open_one(libc, sys_nr, _PERF_TYPE_HARDWARE, _PERF_COUNT_HW_CACHE_MISSES, pid)
+        cache_event = "llc_cache_misses" if cache_fd >= 0 else "unavailable"
+    fds["cache_misses"] = cache_fd
+    return {"fds": fds, "cache_event": cache_event}
+
+
+def _py_perf_read_and_close(ctx):
+    if not ctx:
+        return {}
+    vals = {}
+    muxed = False
+    any_ok = False
+    for name, fd in ctx["fds"].items():
+        v = 0
+        if fd >= 0:
+            try:
+                raw = os.read(fd, 24)
+                if len(raw) == 24:
+                    val, enabled, running = struct.unpack("<QQQ", raw)
+                    any_ok = True
+                    if running > 0 and running < enabled:
+                        muxed = True
+                        v = int(val * (enabled / running) + 0.5)
+                    else:
+                        v = val
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        vals[name] = v
+    if not any_ok:
+        return {}
+    cyc = vals["cycles"]
+    inst = vals["instructions"]
+    br = vals["branches"]
+    bm = vals["branch_misses"]
+    return {
+        "available": True,
+        "multiplexed": muxed,
+        "cycles": cyc,
+        "instructions": inst,
+        "branches": br,
+        "branch_misses": bm,
+        "cache_misses": vals["cache_misses"],
+        "ipc": (inst / cyc) if cyc > 0 else 0.0,
+        "branch_miss_rate": (bm / br) if br > 0 else 0.0,
+        "cache_event": ctx["cache_event"],
+    }
+
+
+def _build_python_aligned_env(base_env, cwd, normalize_env, align_pad):
+    if not normalize_env and not align_pad:
+        return base_env, 0
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("MEASURE_ALIGN_PAD", None)
+    abs_cwd = os.path.realpath(cwd or os.getcwd())
+    env["PWD"] = abs_cwd
+    pad_len = int(align_pad or 0)
+    if normalize_env:
+        total = len(abs_cwd.encode("utf-8")) + 1
+        for k, v in env.items():
+            total += len(k.encode("utf-8")) + 1 + len(v.encode("utf-8")) + 1
+        target = ((total + 1024 + 4095) // 4096) * 4096
+        base_with_key = total + len("MEASURE_ALIGN_PAD=") + 1
+        if target > base_with_key:
+            pad_len += target - base_with_key
+    env["MEASURE_ALIGN_PAD"] = "A" * pad_len
+    return env, pad_len
+
+
+# ---------------------------------------------------------------------------
 # Running workloads
 # ---------------------------------------------------------------------------
 
 class RunResult(object):
-    __slots__ = ("wall", "rss_mib", "returncode", "stdout", "stderr", "timed_out")
+    __slots__ = ("wall", "rss_mib", "returncode", "stdout", "stderr", "timed_out",
+                 "tsc_cycles", "pmu", "pinned_cpu", "env_pad_bytes")
 
-    def __init__(self, wall, rss_mib, returncode, stdout, stderr, timed_out):
+    def __init__(self, wall, rss_mib, returncode, stdout, stderr, timed_out,
+                 tsc_cycles=0, pmu=None, pinned_cpu=-1, env_pad_bytes=0):
         self.wall = wall
         self.rss_mib = rss_mib
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
         self.timed_out = timed_out
+        self.tsc_cycles = tsc_cycles
+        self.pmu = pmu or {}
+        self.pinned_cpu = pinned_cpu
+        self.env_pad_bytes = env_pad_bytes
 
 
 def _kill_group(pid, flag=None):
@@ -333,13 +695,143 @@ def _maxrss_mib(ru):
     return ru.ru_maxrss / 1024.0
 
 
-def run_workload(cmd, cwd=None, timeout=None, env=None):
-    """Run `sh -c cmd` once; wall time, peak RSS (MiB), exit code and output."""
+def _run_workload_native(core, cmd, cwd=None, timeout=None, pin_cpu=None,
+                         collect_pmu=True, normalize_env=False, align_pad=0):
+    argv = [core, "run"]
+    if cwd is not None:
+        argv += ["--cwd", cwd]
+    if timeout is not None:
+        argv += ["--timeout", str(timeout)]
+    if pin_cpu is not None:
+        argv += ["--pin-cpu", str(pin_cpu)]
+    if not collect_pmu:
+        argv.append("--no-pmu")
+    if normalize_env:
+        argv.append("--normalize-env")
+    if align_pad:
+        argv += ["--align-pad", str(align_pad)]
+    argv += ["--", cmd]
+    proc = subprocess.run(argv, capture_output=True)
+    if proc.returncode != 0:
+        raise MeasureError("measure-core run failed: %s" % proc.stderr.decode("utf-8", "replace").strip())
+    data = json.loads(proc.stdout.decode("utf-8", "replace"))
+    return RunResult(
+        wall=float(data["wall_s"]),
+        rss_mib=float(data["rss_mib"]),
+        returncode=int(data["returncode"]),
+        stdout=data.get("stdout", ""),
+        stderr=data.get("stderr", ""),
+        timed_out=bool(data.get("timed_out", False)),
+        tsc_cycles=int(data.get("tsc_cycles", 0)),
+        pmu=data.get("pmu") or {},
+        pinned_cpu=int(data.get("pinned_cpu", -1)),
+        env_pad_bytes=int(data.get("env_pad_bytes", 0)),
+    )
+
+
+def _run_workload_python_fork(cmd, cwd, timeout, run_env, pin_cpu, collect_pmu, pad_bytes):
+    """Pure-Python fork+exec runner with pre-exec perf_event_open(enable_on_exec) and CPU pinning."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        ready_r, ready_w = os.pipe()
+        go_r, go_w = os.pipe()
+        out_fd, err_fd = out.fileno(), err.fileno()
+        exec_env = dict(os.environ if run_env is None else run_env)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setsid()
+                os.close(ready_r)
+                os.close(go_w)
+                if pin_cpu is not None and hasattr(os, "sched_setaffinity"):
+                    os.sched_setaffinity(0, {int(pin_cpu)})
+                if cwd is not None:
+                    os.chdir(cwd)
+                devnull = os.open(os.devnull, os.O_RDONLY)
+                os.dup2(devnull, 0)
+                if devnull > 2:
+                    os.close(devnull)
+                os.dup2(out_fd, 1)
+                os.dup2(err_fd, 2)
+                os.write(ready_w, b"R")
+                os.close(ready_w)
+                os.read(go_r, 1)
+                os.close(go_r)
+                os.execve("/bin/sh", ["/bin/sh", "-c", cmd], exec_env)
+            except BaseException as e:
+                try:
+                    os.write(2, ("measure: exec failed: %s\n" % e).encode("utf-8", "replace"))
+                except OSError:
+                    pass
+                os._exit(127)
+
+        os.close(ready_w)
+        os.close(go_r)
+        os.read(ready_r, 1)
+        os.close(ready_r)
+
+        pmu_ctx = _py_perf_open_child(pid) if collect_pmu else None
+        timed_out = threading.Event()
+        timer = None
+        t0 = time.perf_counter()
+        os.write(go_w, b"G")
+        os.close(go_w)
+
+        if timeout:
+            timer = threading.Timer(timeout, _kill_group, (pid, timed_out))
+            timer.daemon = True
+            timer.start()
+        try:
+            _, status, ru = os.wait4(pid, 0)
+        except BaseException:
+            _kill_group(pid)
+            try:
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+            if pmu_ctx:
+                _py_perf_read_and_close(pmu_ctx)
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+        wall = time.perf_counter() - t0
+        pmu_data = _py_perf_read_and_close(pmu_ctx) if pmu_ctx else {}
+        rc = os.waitstatus_to_exitcode(status)
+        out.seek(0)
+        err.seek(0)
+        return RunResult(wall, _maxrss_mib(ru), rc,
+                         out.read().decode("utf-8", "replace"),
+                         err.read().decode("utf-8", "replace"),
+                         timed_out.is_set(),
+                         pmu=pmu_data,
+                         pinned_cpu=int(pin_cpu) if pin_cpu is not None else -1,
+                         env_pad_bytes=pad_bytes)
+
+
+def run_workload(cmd, cwd=None, timeout=None, env=None, pin_cpu=None,
+                 collect_pmu=False, normalize_env=False, align_pad=0, use_native=True):
+    """Run `sh -c cmd` once; wall time, peak RSS (MiB), optional HW PMU, exit code and output."""
+    if use_native and env is None:
+        core = find_native_core()
+        if core is not None:
+            return _run_workload_native(core, cmd, cwd=cwd, timeout=timeout,
+                                        pin_cpu=pin_cpu, collect_pmu=collect_pmu,
+                                        normalize_env=normalize_env, align_pad=align_pad)
+
+    run_env, pad_bytes = _build_python_aligned_env(env, cwd, normalize_env, align_pad)
+    use_fork_pmu = bool(sys.platform.startswith("linux") and hasattr(os, "fork")
+                        and (collect_pmu or pin_cpu is not None))
+    if use_fork_pmu:
+        return _run_workload_python_fork(cmd, cwd, timeout, run_env, pin_cpu,
+                                         collect_pmu, pad_bytes)
+
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         timed_out = threading.Event()
         timer = None
         t0 = time.perf_counter()
-        proc = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=cwd, env=env,
+        proc = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=cwd, env=run_env,
                                 stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                 start_new_session=True)
         if timeout:
@@ -362,7 +854,8 @@ def run_workload(cmd, cwd=None, timeout=None, env=None):
         return RunResult(wall, _maxrss_mib(ru), proc.returncode,
                          out.read().decode("utf-8", "replace"),
                          err.read().decode("utf-8", "replace"),
-                         timed_out.is_set())
+                         timed_out.is_set(),
+                         env_pad_bytes=pad_bytes)
 
 
 def tail_lines(text, n=20):
@@ -580,6 +1073,42 @@ def doctor_checks(cwd="."):
     tools = {}
     for t in ("py-spy", "perf", "go", "node", "cargo", "taskset"):
         tools[t] = shutil.which(t)
+    tools["measure-core"] = find_native_core()
+
+    native_probe = run_native_probe()
+    if native_probe:
+        inv = "invariant" if native_probe.get("invariant_tsc") else "non-invariant"
+        add("native_core", "ok",
+            "measure-core %s (%s) · %s TSC %.1f MHz · fence overhead %d/%d cyc · pin=%s"
+            % (native_probe.get("version", "?"), native_probe.get("arch", "?"), inv,
+               native_probe.get("tsc_mhz", 0.0),
+               native_probe.get("tsc_overhead_cycles", 0),
+               native_probe.get("fence_overhead_cycles", 0),
+               "cpu %d" % native_probe.get("pinned_cpu", -1)
+               if native_probe.get("pin_ok") else "unavailable"))
+        if native_probe.get("rdpmc_ok"):
+            add("rdpmc", "ok",
+                "userspace rdpmc active (cache event: %s)" % native_probe.get("cache_event", "n/a"))
+        elif native_probe.get("perf_open_ok"):
+            add("rdpmc", "warn",
+                "perf_event_open ok, but userspace rdpmc unavailable (falling back to read())",
+                "check /sys/bus/event_source/devices/cpu/rdpmc")
+        else:
+            add("rdpmc", "warn",
+                native_probe.get("error_detail") or "perf_event_open unavailable",
+                "sudo sysctl -w kernel.perf_event_paranoid=1")
+        jitter = float(native_probe.get("freq_jitter_pct", 0.0))
+        if native_probe.get("perf_open_ok"):
+            if jitter > 3.0:
+                add("freq_jitter", "warn",
+                    "%.2f%% cv across short core-cycle bursts (turbo/DVFS active)" % jitter,
+                    "disable turbo or use --metric cycles / instructions for frequency-invariant verdicts")
+            else:
+                add("freq_jitter", "ok", "%.2f%% cv" % jitter)
+    else:
+        add("native_core", "warn",
+            "measure-core binary not built (using pure-Python fallback; no rdpmc or alignment sweep)",
+            "make   (builds native/measure-core with C + assembly support)")
 
     langs = []
     for marker, lang in LANG_MARKERS:
@@ -612,7 +1141,8 @@ def doctor_checks(cwd="."):
         tool, how = RECOMMENDED[lang]
         recs.append({"language": lang, "marker": marker, "profiler": tool,
                      "available": bool(tools.get(tool)), "how": how})
-    return {"checks": checks, "tools": tools, "languages": recs, "git": git, "env": env_line()}
+    return {"checks": checks, "tools": tools, "languages": recs, "git": git,
+            "env": env_line(), "native_probe": native_probe}
 
 
 def cmd_doctor(args):
@@ -643,17 +1173,28 @@ def cmd_doctor(args):
 # bench
 # ---------------------------------------------------------------------------
 
-def measure_runs(cmd, cwd, n, warmup, kind, parse_re, timeout, label):
+def measure_runs(cmd, cwd, n, warmup, kind, parse_re, timeout, label,
+                 pin_cpu=None, collect_pmu=False, normalize_env=False,
+                 randomize_env=False, seed=None, use_native=True):
+    pad_rng = random.Random((seed if seed is not None else 0) ^ 0x51a7f3) if randomize_env else None
     for _ in range(warmup):
-        check_run(run_workload(cmd, cwd, timeout), label, timeout)
-    values, walls, rss = [], [], []
+        pad = pad_rng.randrange(0, 4096, 16) if pad_rng else 0
+        check_run(run_workload(cmd, cwd, timeout, pin_cpu=pin_cpu,
+                               collect_pmu=False, normalize_env=normalize_env,
+                               align_pad=pad, use_native=use_native),
+                  label, timeout)
+    values, walls, rss, pmus = [], [], [], []
     for _ in range(n):
-        res = run_workload(cmd, cwd, timeout)
+        pad = pad_rng.randrange(0, 4096, 16) if pad_rng else 0
+        res = run_workload(cmd, cwd, timeout, pin_cpu=pin_cpu,
+                           collect_pmu=collect_pmu, normalize_env=normalize_env,
+                           align_pad=pad, use_native=use_native)
         check_run(res, label, timeout)
         walls.append(res.wall)
         rss.append(res.rss_mib)
+        pmus.append(res.pmu)
         values.append(sample_value(res, kind, parse_re))
-    return values, walls, rss
+    return values, walls, rss, pmus
 
 
 def cmd_bench(args):
@@ -662,17 +1203,32 @@ def cmd_bench(args):
     if args.runs < 1:
         raise MeasureError("--runs must be at least 1")
     kind = metric_kind(args)
+    higher_better = bool(args.higher_better or kind == "ipc")
     parse_re = compile_regex(args.parse, "--parse") if args.parse else None
-    values, walls, rss = measure_runs(args.cmd, args.cwd, args.runs, args.warmup, kind, parse_re,
-                                      args.timeout, "bench")
+    use_native = not getattr(args, "no_native", False)
+    pin_cpu = getattr(args, "pin_cpu", None)
+    normalize_env = bool(getattr(args, "normalize_env", False))
+    randomize_env = bool(getattr(args, "randomize_env", False))
+    seed = getattr(args, "seed", None)
+    if seed is None and randomize_env:
+        seed = int(time.time() * 1000) % (2 ** 31)
+    collect_pmu = bool(sys.platform.startswith("linux"))
+    values, walls, rss, pmus = measure_runs(
+        args.cmd, args.cwd, args.runs, args.warmup, kind, parse_re,
+        args.timeout, "bench", pin_cpu=pin_cpu, collect_pmu=collect_pmu,
+        normalize_env=normalize_env, randomize_env=randomize_env,
+        seed=seed, use_native=use_native)
     s = summarize(values)
     rss_med = statistics.median(rss)
+    pmu_sum = summarize_pmu_list(pmus)
     result = {
         "tool": "measure", "version": VERSION, "kind": "bench",
         "cmd": args.cmd, "cwd": os.path.abspath(args.cwd or "."),
         "metric": METRIC_JSON[kind], "parse": args.parse,
-        "higher_better": bool(args.higher_better), "runs": args.runs, "warmup": args.warmup,
+        "higher_better": higher_better, "runs": args.runs, "warmup": args.warmup,
+        "pin_cpu": pin_cpu, "normalize_env": normalize_env, "randomize_env": randomize_env,
         "env": env_line(), "summary": s, "rss_mib_median": rss_med,
+        "pmu_summary": pmu_sum,
         "samples": values, "wall_s": walls, "rss_mib": rss,
     }
     if args.output:
@@ -680,7 +1236,7 @@ def cmd_bench(args):
     if args.json:
         print(json.dumps(result, indent=2))
         return EXIT_OK
-    direction = "higher is better" if args.higher_better else "lower is better"
+    direction = "higher is better" if higher_better else "lower is better"
     print("bench  %s%s" % (args.cmd, "   (cwd %s)" % args.cwd if args.cwd else ""))
     print("runs %d (+%d warmup)   metric: %s (%s)" % (
         args.runs, args.warmup, metric_label(kind, args.parse), direction))
@@ -692,6 +1248,15 @@ def cmd_bench(args):
     print("  min      %10s" % f(s["min"]))
     print("  max      %10s" % f(s["max"]))
     print("  peak rss %8.1f MiB (median)" % rss_med)
+    if pmu_sum:
+        print("  hw pmu   cycles %s · inst %s · ipc %.2f · branch-miss %.2f%% · %s %s" % (
+            fmt_count(pmu_sum["cycles_median"]),
+            fmt_count(pmu_sum["instructions_median"]),
+            pmu_sum["ipc_median"],
+            pmu_sum["branch_miss_rate_median"] * 100.0,
+            pmu_sum["cache_event"],
+            fmt_count(pmu_sum["cache_misses_median"]),
+        ))
     if s["cv"] > CV_WARN:
         print("WARNING: cv %.1f%% > 5%%: noisy. Run `measure doctor`, reduce background load, "
               "or lengthen the workload." % (s["cv"] * 100))
@@ -764,6 +1329,13 @@ def cmd_compare(args):
     max_runs = max(args.max_runs, args.runs)
     seed = args.seed if args.seed is not None else int(time.time() * 1000) % (2 ** 31)
     kind = metric_kind(args)
+    higher_better = bool(args.higher_better or kind == "ipc")
+    use_native = not getattr(args, "no_native", False)
+    pin_cpu = getattr(args, "pin_cpu", None)
+    normalize_env = bool(getattr(args, "normalize_env", False))
+    randomize_env = bool(getattr(args, "randomize_env", False))
+    collect_pmu = bool(sys.platform.startswith("linux"))
+    pad_rng = random.Random(seed ^ 0x51a7f3) if randomize_env else None
     parse_re = compile_regex(args.parse, "--parse") if args.parse else None
     ignore = [compile_regex(p, "--ignore-line") for p in (args.ignore_line or [])]
     strip = ([parse_re] if parse_re else []) + ignore
@@ -771,11 +1343,16 @@ def cmd_compare(args):
 
     for _ in range(args.warmup):
         for side in "AB":
-            check_run(run_workload(sides[side][0], sides[side][1], args.timeout),
+            pad = pad_rng.randrange(0, 4096, 16) if pad_rng else 0
+            check_run(run_workload(sides[side][0], sides[side][1], args.timeout,
+                                   pin_cpu=pin_cpu, collect_pmu=False,
+                                   normalize_env=normalize_env, align_pad=pad,
+                                   use_native=use_native),
                       "warmup %s" % side, args.timeout)
 
     values = {"A": [], "B": []}
     rss = {"A": [], "B": []}
+    pmus = {"A": [], "B": []}
     outputs = {}
     samples = []
     out_diff = None
@@ -788,13 +1365,23 @@ def cmd_compare(args):
         for pair in range(done, target):
             for side in schedule[pair]:
                 cmd, cwd = sides[side]
-                res = run_workload(cmd, cwd, args.timeout)
+                pad = pad_rng.randrange(0, 4096, 16) if pad_rng else 0
+                res = run_workload(cmd, cwd, args.timeout,
+                                   pin_cpu=pin_cpu, collect_pmu=collect_pmu,
+                                   normalize_env=normalize_env, align_pad=pad,
+                                   use_native=use_native)
                 check_run(res, "side %s (pair %d)" % (side, pair + 1), args.timeout)
                 v = sample_value(res, kind, parse_re)
                 values[side].append(v)
                 rss[side].append(res.rss_mib)
-                samples.append({"seq": len(samples), "pair": pair, "side": side, "value": v,
-                                "wall_s": res.wall, "rss_mib": res.rss_mib})
+                pmus[side].append(res.pmu)
+                entry = {"seq": len(samples), "pair": pair, "side": side, "value": v,
+                         "wall_s": res.wall, "rss_mib": res.rss_mib}
+                if res.env_pad_bytes:
+                    entry["env_pad_bytes"] = res.env_pad_bytes
+                if res.pmu and res.pmu.get("available"):
+                    entry["pmu"] = res.pmu
+                samples.append(entry)
                 if side not in outputs:
                     outputs[side] = normalize_output(res.stdout, strip)
                     if len(outputs) == 2:
@@ -805,7 +1392,7 @@ def cmd_compare(args):
                             print("--strict-output: aborting before any timing counts.")
                             return EXIT_OUTPUT_DIFF
         done = target
-        verdict, lo, hi = evaluate_look(values["A"], values["B"], args.higher_better,
+        verdict, lo, hi = evaluate_look(values["A"], values["B"], higher_better,
                                         args.min_effect, ranks[i])
         level = look_level(i, len(looks))
         history.append({"pairs": done, "ci_level": level, "ci_rank": ranks[i], "ci": [lo, hi],
@@ -817,9 +1404,13 @@ def cmd_compare(args):
 
     budget_exhausted = bool(args.until_conclusive and verdict == INCONCLUSIVE)
     a_sum, b_sum = summarize(values["A"]), summarize(values["B"])
-    gain = paired_gain(values["A"], values["B"], args.higher_better)
+    gain = paired_gain(values["A"], values["B"], higher_better)
     line = verdict_line(verdict, gain, lo, hi, level, a_sum, b_sum, kind, budget_exhausted)
     hashes = {s: output_hash(outputs[s]) for s in "AB"}
+    pmu_a = summarize_pmu_list(pmus["A"])
+    pmu_b = summarize_pmu_list(pmus["B"])
+    diag = diagnose_pmu_compare(verdict, kind, gain, args.min_effect,
+                                pmus["A"], pmus["B"], higher_better=higher_better)
     env = env_line()
     result = {
         "tool": "measure", "version": VERSION, "kind": "compare",
@@ -830,15 +1421,19 @@ def cmd_compare(args):
                      "ci_ranks": [ranks[i], done + 1 - ranks[i]],
                      "null_false_positive_bound": null_exclusion_rate(looks, ranks)},
         "looks": history,
-        "min_effect": args.min_effect, "higher_better": bool(args.higher_better),
+        "min_effect": args.min_effect, "higher_better": higher_better,
         "metric": METRIC_JSON[kind], "parse": args.parse,
+        "pin_cpu": pin_cpu, "normalize_env": normalize_env, "randomize_env": randomize_env,
+        "diagnosis": diag,
         "ignore_line": args.ignore_line or [], "seed": seed, "pairs": done,
         "warmup": args.warmup, "until_conclusive": bool(args.until_conclusive),
         "max_runs": max_runs, "budget_exhausted": budget_exhausted, "env": env,
         "a": {"cmd": cmd_a, "cwd": os.path.abspath(cwd_a or "."), "summary": a_sum,
-              "rss_mib_median": statistics.median(rss["A"]), "output_sha256": hashes["A"]},
+              "rss_mib_median": statistics.median(rss["A"]), "pmu_summary": pmu_a,
+              "output_sha256": hashes["A"]},
         "b": {"cmd": cmd_b, "cwd": os.path.abspath(cwd_b or "."), "summary": b_sum,
-              "rss_mib_median": statistics.median(rss["B"]), "output_sha256": hashes["B"]},
+              "rss_mib_median": statistics.median(rss["B"]), "pmu_summary": pmu_b,
+              "output_sha256": hashes["B"]},
         "outputs_identical": out_diff is None, "output_diff": out_diff,
         "schedule": make_schedule(done, seed), "samples": samples,
     }
@@ -855,7 +1450,16 @@ def cmd_compare(args):
           % (done, seed, args.warmup))
     print("metric   %s (%s), min-effect %.1f%%" % (
         metric_label(kind, args.parse),
-        "higher is better" if args.higher_better else "lower is better", args.min_effect * 100))
+        "higher is better" if higher_better else "lower is better", args.min_effect * 100))
+    if pin_cpu is not None or normalize_env or randomize_env:
+        ctrl = []
+        if pin_cpu is not None:
+            ctrl.append("pin_cpu=%d" % pin_cpu)
+        if normalize_env:
+            ctrl.append("normalize_env=on")
+        if randomize_env:
+            ctrl.append("randomize_env=on")
+        print("control  " + " · ".join(ctrl))
     print("env      " + env)
     print("")
     print("  side  %10s %10s %10s %6s %10s %10s %9s" % ("median", "mean", "sd", "cv", "min", "max", "rss MiB"))
@@ -863,6 +1467,15 @@ def cmd_compare(args):
         print("  %-4s  %10s %10s %10s %5.1f%% %10s %10s %9.1f" % (
             side, f(s["median"]), f(s["mean"]), f(s["sd"]), s["cv"] * 100, f(s["min"]),
             f(s["max"]), result[side.lower()]["rss_mib_median"]))
+    if pmu_a and pmu_b:
+        print("")
+        print("  hw pmu (median)  %10s %10s %7s %11s %12s" % (
+            "cycles", "inst", "ipc", "br-miss%", pmu_a["cache_event"]))
+        for side, ps in (("A", pmu_a), ("B", pmu_b)):
+            print("  %-15s  %10s %10s %7.2f %10.2f%% %12s" % (
+                side, fmt_count(ps["cycles_median"]), fmt_count(ps["instructions_median"]),
+                ps["ipc_median"], ps["branch_miss_rate_median"] * 100.0,
+                fmt_count(ps["cache_misses_median"])))
     print("")
     if out_diff:
         print("WARNING: outputs differ (line %d)\n  A: %s\n  B: %s" % (out_diff["line"], out_diff["a"], out_diff["b"]))
@@ -871,6 +1484,11 @@ def cmd_compare(args):
     for side, s in (("A", a_sum), ("B", b_sum)):
         if s["cv"] > CV_WARN:
             print("WARNING: cv of %s is %.1f%% > 5%%: noisy environment or workload." % (side, s["cv"] * 100))
+    if diag and diag.get("message"):
+        if diag.get("severity") == "warn":
+            print(diag["message"])
+        else:
+            print("diag     " + diag["message"])
     if args.output:
         print("wrote    " + args.output)
     print(line)
@@ -1678,6 +2296,186 @@ def cmd_diff(args):
 
 
 # ---------------------------------------------------------------------------
+# In-process C + Assembly microbenchmarking (micro / micro-compare)
+# ---------------------------------------------------------------------------
+
+def _require_native_core():
+    core = find_native_core()
+    if not core:
+        raise MeasureError(
+            "native measure-core binary not found. Build it first with `make` in the measure repo.")
+    return core
+
+
+def _fmt_micro_val(v, metric):
+    if v is None:
+        return "-"
+    if metric == "ipc":
+        return "%.3f" % v
+    if metric in ("tsc", "cycles"):
+        return "%.1f cyc" % v
+    if metric == "instructions":
+        return "%.1f inst" % v
+    return "%.3f" % v
+
+
+def cmd_micro(args):
+    core = _require_native_core()
+    argv = [core, "micro", "--lib", args.lib, "--sym", args.sym,
+            "--arg", str(args.arg), "--iters", str(args.iters),
+            "--runs", str(args.runs), "--warmup", str(args.warmup)]
+    if args.metric:
+        argv += ["--metric", args.metric]
+    if args.pin_cpu is not None:
+        argv += ["--pin-cpu", str(args.pin_cpu)]
+    if args.seed is not None:
+        argv += ["--seed", str(args.seed)]
+    if args.no_align_sweep:
+        argv.append("--no-align-sweep")
+
+    proc = subprocess.run(argv, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise MeasureError(proc.stderr.strip() or "measure-core micro failed")
+    data = json.loads(proc.stdout)
+    data["tool"] = "measure"
+    data["version"] = VERSION
+    data["env"] = env_line()
+    if args.output:
+        write_json(args.output, data)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return EXIT_OK
+
+    r = data["result"]
+    s = r["summary"]
+    m = data["metric"]
+    print("micro    %s:%s (arg=%d, iters=%d)" % (args.lib, args.sym, args.arg, args.iters))
+    print("engine   measure-core (%s) · cpu=%d · rdpmc=%s · align_sweep=%s" % (
+        data["arch"], r["pinned_cpu"], "yes" if r["used_rdpmc"] else "no",
+        "8x4 (0..56B code x 0..48B stack)" if data["align_sweep"] else "off"))
+    print("metric   %s/iter   runs %d (+%d warmup)" % (m, data["runs"], data["warmup"]))
+    print("  median        %12s   cv %.2f%%" % (_fmt_micro_val(s["median"], m), s["cv"] * 100.0))
+    print("  mean / sd     %12s / %s" % (_fmt_micro_val(s["mean"], m), _fmt_micro_val(s["sd"], m)))
+    print("  min / max     %12s / %s" % (_fmt_micro_val(s["min"], m), _fmt_micro_val(s["max"], m)))
+    if r["pmu_available"]:
+        print("  hw pmu        cycles %.1f · inst %.1f · ipc %.2f · br-miss %.3f · %s %.3f" % (
+            r["cycles_summary"]["median"], r["instructions_summary"]["median"],
+            r["median_ipc"], r["median_branch_misses_per_iter"],
+            r["cache_event"], r["median_cache_misses_per_iter"]))
+    if data["align_sweep"]:
+        slots = " ".join("+%dB:%.1f" % (i * 8, v) for i, v in enumerate(r["slot_medians"]) if v is not None)
+        print("  align spread  code %.2f%%  stack %.2f%%" % (
+            r["alignment_spread_pct"], r["stack_spread_pct"]))
+        print("  code slots    " + slots)
+    if args.output:
+        print("wrote    " + args.output)
+    return EXIT_OK
+
+
+def cmd_micro_compare(args):
+    core = _require_native_core()
+    lib_a = args.lib_a or args.lib
+    lib_b = args.lib_b or args.lib
+    if not lib_a or not lib_b or not args.sym_a or not args.sym_b:
+        raise MeasureError("micro-compare needs --sym-a, --sym-b and either --lib or --lib-a/--lib-b")
+    argv = [core, "micro-compare",
+            "--lib-a", lib_a, "--sym-a", args.sym_a,
+            "--lib-b", lib_b, "--sym-b", args.sym_b,
+            "--arg", str(args.arg), "--iters", str(args.iters),
+            "--runs", str(args.runs), "--max-runs", str(args.max_runs),
+            "--warmup", str(args.warmup), "--min-effect", str(args.min_effect)]
+    if args.until_conclusive:
+        argv.append("--until-conclusive")
+    if args.metric:
+        argv += ["--metric", args.metric]
+    if args.pin_cpu is not None:
+        argv += ["--pin-cpu", str(args.pin_cpu)]
+    if args.seed is not None:
+        argv += ["--seed", str(args.seed)]
+    if args.no_align_sweep:
+        argv.append("--no-align-sweep")
+
+    proc = subprocess.run(argv, capture_output=True, text=True)
+    if proc.returncode == EXIT_ERROR or not proc.stdout.strip():
+        raise MeasureError(proc.stderr.strip() or "measure-core micro-compare failed")
+    data = json.loads(proc.stdout)
+    data["tool"] = "measure"
+    data["version"] = VERSION
+    data["env"] = env_line()
+
+    m = data["metric"]
+    lo = data["ci"][0] if data["ci"][0] is not None else 0.0
+    hi = data["ci"][1] if data["ci"][1] is not None else math.inf
+    a_sum = data["a"]["summary"]
+    b_sum = data["b"]["summary"]
+    g, l, h = fmt_ratios(data["gain"], lo, hi)
+    vline = "VERDICT %s  gain %sx [%s, %s] %g%% CI  median %s → %s  n=%d+%d interleaved  cv %.2f%%/%.2f%%" % (
+        data["verdict"], g, l, h, round(data["ci_level"] * 100, 1),
+        _fmt_micro_val(a_sum["median"], m), _fmt_micro_val(b_sum["median"], m),
+        a_sum["n"], b_sum["n"], a_sum["cv"] * 100.0, b_sum["cv"] * 100.0)
+    if data["budget_exhausted"]:
+        vline += "  (run budget exhausted: treat as NO_EFFECT)"
+    data["verdict_line"] = vline
+
+    micro_diag = None
+    if data["verdict"] in (IMPROVED, REGRESSED) and data["a"].get("pmu_available") and data["b"].get("pmu_available"):
+        def _micro_pmu_snap(side_d):
+            return {
+                "available": True,
+                "cycles": side_d["cycles_summary"]["median"],
+                "instructions": side_d["instructions_summary"]["median"],
+                "ipc": side_d["median_ipc"],
+                "branch_misses": max(side_d["median_branch_misses_per_iter"], 1e-9),
+                "cache_misses": max(side_d["median_cache_misses_per_iter"], 1e-9),
+                "cache_event": side_d.get("cache_event", "cache_misses"),
+            }
+        micro_diag = diagnose_pmu_compare(
+            data["verdict"], m, data["gain"], data["min_effect"],
+            [_micro_pmu_snap(data["a"])], [_micro_pmu_snap(data["b"])],
+            higher_better=data["higher_better"])
+    data["diagnosis"] = micro_diag
+
+    if args.output:
+        write_json(args.output, data)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return VERDICT_EXIT[data["verdict"]]
+
+    print("micro-compare  A: %s:%s" % (lib_a, args.sym_a))
+    print("               B: %s:%s" % (lib_b, args.sym_b))
+    print("engine         measure-core (%s) · cpu=%d · rdpmc=%s · align_sweep=%s · iters=%d" % (
+        data["arch"], data["a"]["pinned_cpu"],
+        "yes" if data["a"]["used_rdpmc"] else "no",
+        "8x4 paired" if data["align_sweep"] else "off", data["iters"]))
+    print("metric         %s/iter (%s), min-effect %.1f%%, seed %d" % (
+        m, "higher is better" if data["higher_better"] else "lower is better",
+        data["min_effect"] * 100.0, data["seed"]))
+    print("")
+    print("  side  %12s %12s %7s %7s %10s %10s" % (
+        "median", "sd", "cv", "ipc", "code-aln%", "stack-aln%"))
+    for side_key, label in (("a", "A"), ("b", "B")):
+        sr = data[side_key]
+        ss = sr["summary"]
+        print("  %-4s  %12s %12s %6.2f%% %7.2f %9.2f%% %9.2f%%" % (
+            label, _fmt_micro_val(ss["median"], m), _fmt_micro_val(ss["sd"], m),
+            ss["cv"] * 100.0, sr["median_ipc"],
+            sr["alignment_spread_pct"], sr["stack_spread_pct"]))
+    print("")
+    if data["alignment_warning"]:
+        print("WARNING: code/stack alignment spread exceeds min-effect (%.1f%%); "
+              "verify with --align-sweep enabled across all slots." % (data["min_effect"] * 100.0))
+    if micro_diag and micro_diag.get("message"):
+        if micro_diag.get("severity") == "warn":
+            print(micro_diag["message"])
+        else:
+            print("diag           " + micro_diag["message"])
+    if args.output:
+        print("wrote    " + args.output)
+    print(vline)
+    return VERDICT_EXIT[data["verdict"]]
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1714,10 +2512,17 @@ def build_parser():
     b = sub.add_parser("bench", parents=[common], help="time one command")
     b.add_argument("--runs", type=int, default=15)
     b.add_argument("--warmup", type=int, default=2)
-    b.add_argument("--metric", choices=["time", "rss"], default="time",
-                   help="time = wall clock (default), rss = peak resident memory in MiB")
+    b.add_argument("--metric", choices=list(ALL_METRICS), default="time",
+                   help="time, rss, or HW PMU counter (cycles, instructions, ipc, branch-misses, cache-misses)")
     b.add_argument("--parse", metavar="REGEX", help="metric = float in capture group 1 of stdout/stderr")
     b.add_argument("--higher-better", action="store_true")
+    b.add_argument("--pin-cpu", type=int, metavar="N", help="pin workload to logical CPU N")
+    b.add_argument("--normalize-env", action="store_true",
+                   help="pad env+cwd byte size to eliminate Mytkowicz path-length bias")
+    b.add_argument("--randomize-env", action="store_true",
+                   help="randomize env size (0..4080B) per run to turn stack-layout bias into symmetric noise")
+    b.add_argument("--seed", type=int, help="PRNG seed for --randomize-env")
+    b.add_argument("--no-native", action="store_true", help="disable native measure-core runner")
     b.add_argument("--timeout", type=float, metavar="S")
     b.add_argument("--cwd", metavar="DIR")
     b.add_argument("-o", dest="output", metavar="OUT.json")
@@ -1732,15 +2537,57 @@ def build_parser():
     c.add_argument("--min-effect", type=float, default=0.02)
     c.add_argument("--until-conclusive", action="store_true")
     c.add_argument("--max-runs", type=int, default=60, help="pair budget for --until-conclusive")
-    c.add_argument("--metric", choices=["time", "rss"], default="time",
-                   help="time = wall clock (default), rss = peak resident memory in MiB")
+    c.add_argument("--metric", choices=list(ALL_METRICS), default="time",
+                   help="time, rss, or HW PMU counter (cycles, instructions, ipc, branch-misses, cache-misses)")
     c.add_argument("--parse", metavar="REGEX", help="metric = float in capture group 1 of stdout/stderr")
     c.add_argument("--higher-better", action="store_true")
+    c.add_argument("--pin-cpu", type=int, metavar="N", help="pin workload to logical CPU N")
+    c.add_argument("--normalize-env", action="store_true",
+                   help="pad env+cwd byte size equally on A and B to cancel path-length stack bias")
+    c.add_argument("--randomize-env", action="store_true",
+                   help="randomize env size (0..4080B) per run to convert stack-layout bias into zero-mean noise")
+    c.add_argument("--no-native", action="store_true", help="disable native measure-core runner")
     c.add_argument("--seed", type=int)
     c.add_argument("--strict-output", action="store_true")
     c.add_argument("--ignore-line", action="append", metavar="REGEX")
     c.add_argument("--timeout", type=float, metavar="S")
     c.add_argument("-o", dest="output", metavar="OUT.json")
+
+    mi = sub.add_parser("micro", parents=[common],
+                        help="in-process C+asm microbenchmark with rdpmc and alignment sweep")
+    mi.add_argument("--lib", required=True, metavar="PATH.so")
+    mi.add_argument("--sym", required=True, metavar="SYMBOL")
+    mi.add_argument("--arg", type=int, default=0)
+    mi.add_argument("--iters", type=int, default=10000)
+    mi.add_argument("--runs", type=int, default=32)
+    mi.add_argument("--warmup", type=int, default=4)
+    mi.add_argument("--metric", choices=list(MICRO_METRICS),
+                    help="tsc, cycles, instructions, ipc, branch-misses, cache-misses")
+    mi.add_argument("--pin-cpu", type=int, metavar="N")
+    mi.add_argument("--seed", type=int)
+    mi.add_argument("--no-align-sweep", action="store_true")
+    mi.add_argument("-o", dest="output", metavar="OUT.json")
+
+    mc = sub.add_parser("micro-compare", parents=[common],
+                        help="interleaved in-process A/B microbenchmark with rdpmc and alignment control")
+    mc.add_argument("--lib", metavar="PATH.so", help="shared library holding both symbols")
+    mc.add_argument("--lib-a", metavar="PATH.so")
+    mc.add_argument("--sym-a", required=True, metavar="SYMBOL")
+    mc.add_argument("--lib-b", metavar="PATH.so")
+    mc.add_argument("--sym-b", required=True, metavar="SYMBOL")
+    mc.add_argument("--arg", type=int, default=0)
+    mc.add_argument("--iters", type=int, default=10000)
+    mc.add_argument("--runs", type=int, default=32)
+    mc.add_argument("--max-runs", type=int, default=64)
+    mc.add_argument("--warmup", type=int, default=4)
+    mc.add_argument("--until-conclusive", action="store_true")
+    mc.add_argument("--min-effect", type=float, default=0.02)
+    mc.add_argument("--metric", choices=list(MICRO_METRICS),
+                    help="tsc, cycles, instructions, ipc, branch-misses, cache-misses")
+    mc.add_argument("--pin-cpu", type=int, metavar="N")
+    mc.add_argument("--seed", type=int)
+    mc.add_argument("--no-align-sweep", action="store_true")
+    mc.add_argument("-o", dest="output", metavar="OUT.json")
 
     pr = sub.add_parser("profile", parents=[common], help="sample a command into PREFIX.folded")
     pr.add_argument("--lang", choices=["auto", "python", "native", "node", "go"], default="auto")
@@ -1769,6 +2616,7 @@ def build_parser():
 
 
 COMMANDS = {"doctor": cmd_doctor, "bench": cmd_bench, "compare": cmd_compare,
+            "micro": cmd_micro, "micro-compare": cmd_micro_compare,
             "profile": cmd_profile, "hotspots": cmd_hotspots, "diff": cmd_diff}
 
 
@@ -1781,7 +2629,7 @@ def main(argv=None):
         parser.print_help()
         return EXIT_ERROR
     args.cmd = join_command(cmd_tokens)
-    if args.cmd and args.command in ("doctor", "hotspots", "diff"):
+    if args.cmd and args.command in ("doctor", "hotspots", "diff", "micro", "micro-compare"):
         parser.error("%s does not take a command after --" % args.command)
     try:
         return COMMANDS[args.command](args)

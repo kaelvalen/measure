@@ -5,3 +5,8 @@ __pycache__/
 examples/python-logscan/data.log
 examples/python-logscan/fixed/data.log
 evals/results/
+native/src/*.o
+native/measure-core
+native/libmeasure_core.so
+native/tests/test_native
+native/tests/test_kernels.so

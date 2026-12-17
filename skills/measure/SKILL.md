@@ -35,6 +35,9 @@ Find or create a reproducible command that exercises the slow path.
 - Use a fixed seed and fixed input. Pass inputs by **absolute path** so both sides of a compare read the same file.
 - Make each run take at least 200 ms. Below that, process startup dominates. Use a bigger input, or have the program print its own metric and use `--parse REGEX` (add `--higher-better` for throughput).
 - Memory work: compare with `--metric rss` (peak resident MiB) instead of time.
+- Hardware-counter & native microbenchmarks:
+  - Use `--metric cycles|instructions|ipc|branch-misses|cache-misses` on `bench`/`compare` for frequency-invariant verdicts under turbo (works via `native/measure-core` or pure-Python `ctypes` fallback on Linux), plus `--pin-cpu N`, `--normalize-env` (equalizes `envp + cwd` across worktrees), and `--randomize-env` (randomizes per-run env padding `0..4080B`). Watch the automatic `diag` / `WARNING` lines when retired instructions stay flat despite a wall-time/cycle change.
+  - For C/C++/Rust `.so` functions below 200 ms, build `native/measure-core` (`make`) and use `measure micro` / `measure micro-compare` (`rdpmc` + `CPUID/RDTSCP` + 8x4 code/stack alignment sweep).
 - Store generated workloads and inputs in `.measure/workloads/`.
 - If you cannot build a workload without guessing the user's real usage, ask the user once.
 
