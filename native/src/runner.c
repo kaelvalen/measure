@@ -151,6 +151,27 @@ static void free_envp(char **envp) {
     free(envp);
 }
 
+static void write_best_effort(int fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+}
+
+static void read_one_byte(int fd, char *out_byte) {
+    for (;;) {
+        ssize_t n = read(fd, out_byte, 1);
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
 static int try_pidfd_open(pid_t pid) {
 #ifdef __NR_pidfd_open
     return (int)syscall(__NR_pidfd_open, pid, 0U);
@@ -221,7 +242,7 @@ int measure_run_command(const measure_run_opts_t *opts, measure_run_result_t *ou
             char msg[256];
             int n = snprintf(msg, sizeof(msg), "measure-core: chdir(%s) failed: %s\n",
                              opts->cwd, strerror(saved));
-            if (n > 0) (void)write(err_fd, msg, (size_t)n);
+            if (n > 0) write_best_effort(err_fd, msg, (size_t)n);
             _exit(126);
         }
 
@@ -237,10 +258,10 @@ int measure_run_command(const measure_run_opts_t *opts, measure_run_result_t *ou
 
         /* Tell parent we are ready for PMU attachment, then wait for go token. */
         char tok = 'R';
-        (void)write(ready_pipe[1], &tok, 1);
+        write_best_effort(ready_pipe[1], &tok, 1);
         close(ready_pipe[1]);
 
-        (void)read(go_pipe[0], &tok, 1);
+        read_one_byte(go_pipe[0], &tok);
         close(go_pipe[0]);
 
         char *argv_sh[4] = { (char *)"/bin/sh", (char *)"-c", (char *)opts->cmd, NULL };
@@ -253,7 +274,7 @@ int measure_run_command(const measure_run_opts_t *opts, measure_run_result_t *ou
     close(go_pipe[0]);
 
     char tok = 0;
-    (void)read(ready_pipe[0], &tok, 1);
+    read_one_byte(ready_pipe[0], &tok);
     close(ready_pipe[0]);
 
     out->pinned_cpu = opts->pin_cpu;
@@ -269,7 +290,7 @@ int measure_run_command(const measure_run_opts_t *opts, measure_run_result_t *ou
     double t0 = now_monotonic_raw_s();
     uint64_t tsc0 = measure_tsc_start(NULL);
     tok = 'G';
-    (void)write(go_pipe[1], &tok, 1);
+    write_best_effort(go_pipe[1], &tok, 1);
     close(go_pipe[1]);
 
     int status = 0;
